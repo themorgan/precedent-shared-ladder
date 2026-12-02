@@ -644,6 +644,53 @@ print(repr(pb.main_test_holds_produce({str(r)!r}, say=lambda *a: None)))
           f'stated cases)', not bad, '; '.join(f'{n} ({d})' for n, d in bad))
 
 
+def check_main_test_no_result_on_main_runs_the_local_suite():
+    """A wait whose commit main already carries, with no result from GitHub
+    (no run, or only one cancelled before a step ran), runs the full local
+    suite on main and that decides; never "fix main now". Not yet merged,
+    no result still says "Do not merge".
+
+    2026-12-02, a consumer: every Produce merges at once, GitHub cancels the
+    pull request's test with zero steps, and the wait said FAILED twice in
+    one day over a test that never ran. The engine's half (a cancelled run
+    with no step is no result) is tested in BestPractice."""
+    sys.path.insert(0, str(ROOT / 'tools'))
+    try:
+        import precedent_branches as pb
+    finally:
+        sys.path.pop(0)
+    cases, ran = [], []
+    names = ('github_tests', 'github_test_state', '_on_main_already', '_run_expected',
+             'run_tests', 'GITHUB_START_WAIT_SECONDS')
+    saved = {n: getattr(pb, n) for n in names if hasattr(pb, n)}
+    try:
+        pb.github_tests = lambda root, sha: [('.github/workflows/t.yml', None)]
+        pb.github_test_state = lambda *a, **k: ('none', 't.yml never ran on it')
+        pb._run_expected = lambda *a, **k: (None, '')
+        pb.GITHUB_START_WAIT_SECONDS = 0
+        pb.run_tests = lambda root, branch, say: ran.append(branch) or 0
+        for merged, rc_want in ((True, 0), (False, 1)):
+            pb._on_main_already = lambda root, sha, m=merged: m
+            said = []
+            ran.clear()
+            rc = pb.wait_for_main_test(ROOT, 'c' * 40, said.append)
+            if merged:
+                cases.append(('merged, no result: the local suite runs on main and decides',
+                              rc == rc_want and ran == [pb.MAIN]
+                              and any('NO RESULT' in x for x in said)
+                              and not any('straight into it' in x for x in said), said))
+            else:
+                cases.append(('CONTROL: not merged, no result still says do not merge',
+                              rc == rc_want and not ran
+                              and any('Do not merge' in x for x in said), said))
+    finally:
+        for n, v in saved.items():
+            setattr(pb, n, v)
+    bad = [(n, d) for n, ok, d in cases if not ok]
+    check(f'no main-test result on a merged commit runs the local suite ({len(cases)} stated cases)',
+          not bad, '; '.join(f'{n} ({d})' for n, d in bad))
+
+
 def check_engine_commits_state_their_author():
     """Every commit the engine makes states its author (2026-09-26).
 
