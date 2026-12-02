@@ -105,7 +105,7 @@ Run:  python3 tools/doc_lint.py             # changed-vs-default-branch, gate
 (In a repo that vendors this the classic way, the path is
 process/upstream/tools/doc_lint.py.)
 """
-import json, re, sys, subprocess, pathlib, unicodedata
+import bisect, json, re, sys, subprocess, pathlib, unicodedata
 import frontmatter_yaml
 import generated_blocks
 
@@ -759,6 +759,42 @@ def looks_like_placeholder(tok):
         ord(b) - ord(a) == 1 for a, b in zip(tok, tok[1:]))
 
 
+# A date or time format written in its letters: YYYY-MM-DD, DD/MM/YY,
+# HH:MM. Each letter run stands for a digit field, so none of them is an
+# initialism anybody could gloss. Read as a whole pattern, two or more
+# fields joined by - / : or ., so a lone DD or YY elsewhere is still
+# checked. Found 2026-11-19: a consumer's SOP notes quoting a doc title
+# ending "YYYY-MM-DD" had YYYY and DD refused, and that blocked a Produce.
+DATE_FIELD = r'(?:Y{2}|Y{4}|M{1,4}|D{1,2}|H{1,2}|S{1,2})'
+DATE_FORMAT_RE = re.compile(rf'\b{DATE_FIELD}(?:[-/:.]{DATE_FIELD})+\b')
+
+
+# A proper name led by a word in capitals: "the ATCO Pest Control video".
+# The capitals are part of the name, which is already the fullest form the
+# document can give, so there is nothing to expand (Morgan, 2026-11-19:
+# proper nouns need no definition). Read narrowly, so a real acronym in a
+# sentence is still caught: the capitals word comes right after a word in
+# lowercase, two or more Title-Case words follow it, and the line is not a
+# heading (headings are Title Case throughout, so they would read as names).
+# An opening bracket or quotation mark may sit between: a name ("ATCO
+# Pest Control").
+PROPER_NAME_AFTER_RE = re.compile(r"(?:[ \t]+[A-Z][a-z][A-Za-z'’&-]*){2,}")
+PROPER_NAME_BEFORE_RE = re.compile(r"(?:^|[\s(])[a-z][A-Za-z'’-]*[ \t]+[(\"“]*$")
+
+
+def starts_a_proper_name(line, start, end):
+    """True when the capitals token at line[start:end] leads a proper name:
+    "created the ATCO Pest Control video", "a call with PCI Pest Control".
+    See PROPER_NAME_AFTER_RE for the narrow reading and why. False on a
+    heading line, and where the token stands alone ("the SEO plan") or
+    inside a Title-Case run it does not start ("Weekly Technical SEO
+    Audit")."""
+    if line.lstrip().startswith('#'):
+        return False
+    return bool(PROPER_NAME_AFTER_RE.match(line, end)
+                and PROPER_NAME_BEFORE_RE.search(line[:start]))
+
+
 # Letters then a run of digits: an item's code, never an initialism. See
 # looks_like_an_id().
 ID_CODE_RE = re.compile(r'[A-Z]{2,4}[0-9]{2,}')
@@ -823,6 +859,58 @@ def blank_wrapped_code_spans(text):
     return '\n'.join(out)
 
 
+# A line that starts a new unit of its own, never the continuation of the
+# paragraph above it: a heading, a table row, a list item.
+_UNIT_START_RE = re.compile(r'\s*(?:#|\||[-*+] |\d+[.)] )')
+_UNIT_ALONE_RE = re.compile(r'\s*(?:#|\|)')
+
+
+def paragraphs(text):
+    """[(first line number, joined text, offset of each line in it)] -- the
+    prose of `text` one paragraph at a time, its wrapped lines joined with a
+    space, so a check that reads a unit at a time sees a quotation, a code
+    span, an expansion or a name that a line break splits. Fenced blocks and
+    blockquotes are left out (the scan skips both); headings, table rows,
+    list items and each line of YAML front matter start a unit of their own.
+
+    A blockquote is somebody else's words, quoted verbatim: a document
+    cannot gloss an acronym inside one without altering the quote, and
+    shouting inside one is the quoted person's emphasis (precedent-
+    individual's name-the-branch practice quotes an all-caps message, and
+    PLEASE, DO and LIKE were reported as unglossed acronyms).
+
+    Found 2026-11-20: a consumer quoted Morgan's "the MS WORD version ONLY"
+    with the line break inside the quotation, and a line-at-a-time scan
+    never saw the quotation, so MS was refused and a Produce stopped. A
+    line-at-a-time read gets every wrapped construct wrong the same way;
+    joining the paragraph fixes the family, not the one case."""
+    units, cur, fenced, front = [], None, False, False
+    for i, line in enumerate((text or '').split('\n'), 1):
+        if line.strip() == '---' and (i == 1 or front):
+            # YAML front matter: every line is a field of its own.
+            front, cur = i == 1, None
+            continue
+        if front:
+            units.append((i, line, [0]))
+            continue
+        if line.lstrip().startswith('```'):
+            fenced, cur = not fenced, None
+            continue
+        if fenced or not line.strip() or line.lstrip().startswith('>'):
+            cur = None
+            continue
+        if cur is None or _UNIT_START_RE.match(line):
+            cur = [i, line, [0]]
+            units.append(cur)
+            if _UNIT_ALONE_RE.match(line):
+                # A heading or a table row never runs on into the next line.
+                cur = None
+        else:
+            cur[2].append(len(cur[1]) + 1)
+            cur[1] += ' ' + line.strip()
+    return [tuple(u) for u in units]
+
+
 def scan_unglossed(text, known, path=None):
     """[(lineno, TOKEN)] — every ALL-CAPS token in `text` that is not a
     known acronym, not glossed inline as `LONG FORM (TOK)`, not a filename
@@ -844,27 +932,12 @@ def scan_unglossed(text, known, path=None):
     # numbers still point at the right line.
     text = HTML_COMMENT_RE.sub(lambda m: '\n' * m.group(0).count('\n'), text or '')
     text = blank_wrapped_code_spans(text)
-    out, seen, incode = [], set(), False
-    for i, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith('```'):
-            incode = not incode
-            continue
-        if incode:
-            continue
-        if line.lstrip().startswith('>'):
-            # A blockquote is somebody else's words, quoted verbatim. A
-            # document cannot gloss an acronym inside a quotation without
-            # altering the quote, and shouting inside one is the quoted
-            # person's emphasis, not the document's -- precedent-individual's
-            # name-the-branch practice quotes an all-caps message, and PLEASE,
-            # DO and LIKE were all reported as unglossed acronyms, landing on
-            # whichever consumer repo materialized that practice first. Same
-            # reasoning as the fenced-block skip above; the alternative, a
-            # hand-kept list of ordinary words somebody shouted, is wrong the
-            # first time somebody shouts a word nobody thought of.
-            continue
+    out, seen = [], set()
+    for first, line, starts in paragraphs(text):
         clean = _decontent(line)
         shouted = [r.span() for r in SHOUTED_RUN_RE.finditer(clean)]
+        # A date or time format (YYYY-MM-DD): see DATE_FORMAT_RE.
+        shouted += [r.span() for r in DATE_FORMAT_RE.finditer(clean)]
         for q in QUOTATION_RE.finditer(clean):
             shouted += [(q.start() + r.start(), q.start() + r.end())
                         for r in QUOTED_SHOUT_RE.finditer(q.group(0))]
@@ -904,6 +977,10 @@ def scan_unglossed(text, known, path=None):
                 # "GS69", "FF216" -- an item's code, not an acronym. See
                 # looks_like_an_id().
                 continue
+            if starts_a_proper_name(clean, m.start(), m.end()):
+                # "the ATCO Pest Control video" -- a proper name, which
+                # needs no definition. See starts_a_proper_name().
+                continue
             if FILENAME_STEM_RE.match(clean, m.end()):
                 # An ALL-CAPS filename stem is a file reference, not an
                 # acronym: LEDGER.md, MAP.md, TODO.md, AGENTS.md. This
@@ -922,7 +999,8 @@ def scan_unglossed(text, known, path=None):
                 continue
             if expanded_after(tok, clean, m.end()):
                 continue
-            out.append((i, tok))
+            out.append((first + bisect.bisect_right(starts, m.start()) - 1,
+                        tok))
     return out
 
 
@@ -1790,11 +1868,28 @@ def is_declared_output(path):
     return bool(title_case.is_outward(path, ROOT))
 
 
+CHANGE_HISTORY_WHY = ("a document's own change history belongs in the record "
+                      "doc or version control, never in a section of the document")
+
+
+def is_change_form(path):
+    """True for a pull request form: GitHub's pull_request_template.md, or a
+    file under a PULL_REQUEST_TEMPLATE directory. Its "What changed" heading
+    asks the author what their pull request changes; it is not the form
+    recounting its own earlier versions, which is what the change-history
+    pattern is for. That pattern arrived 2026-11-17 and refused this
+    repository's own form the first time anyone edited it, two days later."""
+    parts = [x.lower() for x in pathlib.PurePath(str(path)).parts]
+    return bool(parts) and (parts[-1] == 'pull_request_template.md'
+                            or 'pull_request_template' in parts[:-1])
+
+
 def check_residue(path):
     """[(lineno, message)] process-residue hits in a deliverable doc."""
     if is_record_doc(path) or is_declared_internal(path):
         return []
     out = []
+    form = is_change_form(path)
     # Was r"\]\([^)]*_(record|diligence)\.md\)" -- only two of the six
     # record-doc name suffixes is_record_doc() (and RECORD_NAME_RE) already
     # recognize. A line that is legitimately just a link to
@@ -1813,6 +1908,8 @@ def check_residue(path):
         if link_re.search(line):
             continue        # the one allowed reference: a link to the record
         for pat, why in RESIDUE_PATTERNS:
+            if form and why == CHANGE_HISTORY_WHY:
+                continue
             if pat.search(line):
                 out.append((i, why))
     return out
