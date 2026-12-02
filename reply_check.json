@@ -9,6 +9,7 @@
     "why": "Morgan, 2026-09-29 (strength: decided): the first bullet after the Boildown heading names the branch this session's work is on and the stage it has finished, with no exception. Blocking, like the heading beside it, because it is structural: the line is either first under the heading or it is not, and a line meant for every reply is the kind a session drops when the rest of the reply feels finished.",
     "checks_practice_at": "practices/stage-word-carries-its-step.md",
     "id": "boildown-first-bullet",
+    "core": "The first bullet under it starts \"The work of this session is now on: \" and names the branch and the step it finished (\"step 3 of 5, Booked\"; \"no branch yet, step 1 of 5, Consider\" in a plan-only reply).",
     "_examples": [
       {
         "reply": "Done.\n\n## Boildown\n- The work of this session is now on: staging (you have finished step 3 of 5, Booked).\n",
