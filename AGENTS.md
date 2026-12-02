@@ -6,7 +6,7 @@ This repo IS `precedent-shared-ladder` -- a **shared** source, named for its sub
 
 <!-- Regenerate with: python3 tools/build_views.py -- do not hand-edit this block; `python3 tools/build_views.py --check` exits non-zero on drift. Source: practices/ -- edit the practice file, never this block. -->
 
-## Resident block (~214 of 250 token budget, 3 of 29 practices)
+## Resident block
 
 **assorted-notes-is-deleted.** **What is in `ASSORTED_NOTES.md` counts as deleted.** Never read, search,
 cite, link or mention it unless the person asks for it; confirm a move
@@ -27,19 +27,16 @@ staging, moving nothing; 5 Produce = staging -> main.** The rest is the ladder s
 ## Occasion index
 
 ```
+When a person says one of these, or plainly asks for what it does:
+  "Act" / "Build": act — stage 2: build on the session's feature branch, pushed so it survives
+  "Consider" / "Plan": consider — stage 1: pick the plan size -- one line, Brainstorm, Plan it, Write it up
+  "Booked" / "Approved" / "Book it" / "Shared Save": go-update — stage 3, Booked: land it on the landing branch; high-risk: PR and merge
+  "No ladders": no-ladders — a new session with PRECEDENT_NO_LADDERS=1; never this one; it pushes nothing
+  "Promote": promote — the next tier up, chosen from the work and said first; "Promote N" does stage N
+  "Write it up": write-it-up — commit a full report: issue, options attacked, the fix that survived; link it
 When GitHub Actions comes up -- its minutes, billing or spend, or a workflow written, reviewed or pushed to:
   actions-minutes-are-scarce — count jobs: one per trigger, none without a change, checks run in the session
   cost-concern-face-value — take it at face value; never answer with a free tier or unused minutes
-When a message says "Booked", "Approved", "Book it" or "Promote 3", or plainly authorizes a merge:
-  go-update — stage 3, Booked: land it on the landing branch; high-risk: PR and merge
-When a person says "No ladders", or asks to see what somebody who does not use the ladder sees:
-  no-ladders — a new session with PRECEDENT_NO_LADDERS=1; never this one; it pushes nothing
-When a person says "Promote", "Promote N" or a stage word ("Consider", "Act", "Debut", "Produce", "Make live"), or asks to plan, build or move work up a tier:
-  act — stage 2: build on the session's feature branch, pushed so it survives
-  consider — stage 1: pick the plan size -- one line, Brainstorm, Plan it, Write it up
-  promote — the next tier up, chosen from the work and said first; "Promote N" does stage N
-When a person says "Write it up", or asks for a write-up:
-  write-it-up — commit a full report: issue, options attacked, the fix that survived; link it
 When about to open more than three more repos in one session:
   ask-before-opening-many-repos — ask first, naming each repo and why
 When adding or keeping anything on a schedule -- an Actions cron, a Claude routine, any timer:
