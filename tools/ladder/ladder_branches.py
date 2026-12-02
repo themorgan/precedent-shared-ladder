@@ -186,6 +186,9 @@ def wait_for_main_test(root, sha, say=_say, gh=None, copy=None):
     if state == 'none':
         coming, why = _run_expected(root, sha, gh)
         if coming is False:
+            if _on_main_already(root, sha):
+                return _local_suite_instead(root, sha, f'{detail}, and no run of it '
+                                            f'will start: {why}', say)
             say(f'GitHub test NONE on {sha[:12]}: {detail}, and no run of it will '
                 f'start: {why}. Not waiting. Do not merge.')
             return 1
@@ -216,6 +219,8 @@ def wait_for_main_test(root, sha, say=_say, gh=None, copy=None):
             say(f'GitHub test PASSED on {sha[:12]}: {detail}. Merge the pull request '
                 f'into {core.MAIN} with a merge commit{core._at_head(sha)}.')
         return 0
+    if merged and state == 'none':
+        return _local_suite_instead(root, sha, detail, say)
     if merged:
         say(f'GitHub test {state.upper()} on {sha[:12]}: {detail}. {core.MAIN} already '
             f'carries it, so fix {core.MAIN} now, straight into it: cut a branch '
@@ -226,6 +231,17 @@ def wait_for_main_test(root, sha, say=_say, gh=None, copy=None):
     else:
         say(f'GitHub test {state.upper()} on {sha[:12]}: {detail}. Do not merge.')
     return 1
+
+
+def _local_suite_instead(root, sha, detail, say):
+    """Contract: main already carries `sha` and GitHub gave no verdict on it
+    (no run, or only runs cancelled before a step ran), so the full local
+    suite on main decides instead: -> its exit code, 0 passed, 1 failed.
+    Never "fix main now" over a test that did not run (2026-12-02)."""
+    say(f'GitHub test NO RESULT on {sha[:12]}: {detail}. {core.MAIN} already '
+        f'carries it, and nothing tested it there, so the full local suite runs '
+        f'on {core.MAIN} instead:')
+    return core.run_tests(root, core.MAIN, say)
 
 
 def _on_main_already(root, sha):
