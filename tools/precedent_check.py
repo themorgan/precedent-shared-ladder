@@ -1086,7 +1086,11 @@ def _strip_relative_prefix(path):
             return path
 
 
-_MD_LINK_RE = re.compile(r'\[([^\]\n]*)\]\([^)\s]*\)')
+# Named apart from the link-TARGET pattern further down (2026-12-19). Both
+# were called _MD_LINK_RE, so the later one replaced this one at import and
+# _rule_prose kept every link's target and dropped its label: a repointed
+# link read as new prose.
+_RULE_LINK_LABEL_RE = re.compile(r'\[([^\]\n]*)\]\([^)\s]*\)')
 
 
 # A Rule counts as REWRITTEN when the edit is big enough, in both absolute
@@ -1104,7 +1108,7 @@ _RULE_REWRITE_MIN_SHARE = 0.15
 
 def _rule_prose(sections):
     """A Rule's words, with link TARGETS dropped and the label kept."""
-    return _MD_LINK_RE.sub(r'\1', sections.get('rule', '')).strip()
+    return _RULE_LINK_LABEL_RE.sub(r'\1', sections.get('rule', '')).strip()
 
 
 def _rule_was_rewritten(old_sections, new_sections):
@@ -1655,7 +1659,7 @@ REPLY_KEYS_READING_THE_MACHINE = (
 def _reply_example_problems(root):
     """-> [(index, problem)] for reply_check.json's requirements whose own
     `_examples` -- [{"reply": ..., "refused": true|false, "timeline"?: ...,
-    "wake"?: ..., "written"?: [paths]}, ...] -- the reply
+    "wake"?: ..., "written"?: [paths], "role"?: the declared role}, ...] -- the reply
     check does not answer as declared, and the indexes of requirements that
     carry none. -> None when there is no reply_check.json.
 
@@ -1700,7 +1704,7 @@ def _reply_example_problems(root):
             got = bool(_prc.violations(
                 ex['reply'], [one],
                 timeline=[tuple(t) for t in timeline] if timeline else None,
-                wake=ex.get('wake'), written=ex.get('written')))
+                wake=ex.get('wake'), written=ex.get('written'), role=ex.get('role')))
             if got != bool(ex['refused']):
                 wrong.append((i, f'{"lets through" if not got else "refuses"} '
                                  f'{ex["reply"][:80]!r}, which its example says it '
@@ -2997,6 +3001,8 @@ def _practice_carries_its_files(ctx):
        binds_publishers=True)
 def _no_version_suffix(ctx):
     out = []
+    config = ctx.root / 'precedent.json'
+    archived = json.loads(config.read_text()).get('report_predecessors', {}) if config.is_file() else {}
     for f in ctx.added_files():
         path = pathlib.PurePath(f)
         stem = path.name
@@ -3036,6 +3042,11 @@ def _no_version_suffix(ctx):
         # suffixed beside its unsuffixed predecessor. If a sibling with the
         # suffix stripped already exists in the same directory, this added
         # file is that legitimate case, not a redundant-with-VCS label.
+        # Historical reports may change title and format between editions.
+        prior = archived.get(f) if isinstance(archived, dict) else None
+        if isinstance(prior, str) and pathlib.PurePath(prior).parent == path.parent and pathlib.PurePath(prior) != path:
+            if (ctx.root / prior).is_file() and not (ctx.root / prior).is_symlink():
+                continue
         if has_predecessor:
             continue
         out.append(Finding(f, 'the file name carries its version '
@@ -9043,7 +9054,7 @@ def _workflow_file_outside_vendoring(ctx):
 
     findings = []
     for rel in untracked:
-        if rel in exempt:
+        if rel in exempt or pve._person_approved_workflow(ctx.root, rel, _approval_problem):
             continue
         findings.append(Finding(
             rel,
@@ -11711,6 +11722,33 @@ def _names_path(line, path):
             return True
 
 
+# A PATH READ AT A NAMED COMMIT IS HISTORY, NOT A LINK (2026-12-19). A
+# consumer's test restored a deleted file from an old commit with git, and
+# the deletion was refused because that line named the path. Two shapes
+# read a path out of history rather than the working tree: `<rev>:<path>`
+# (git show, cat-file), where the revision is a hash, a HEAD~N, or a
+# placeholder an f-string fills; and `checkout`/`restore` given a revision
+# before `--`. Both are blanked before the line is asked whether it names
+# the path; `git checkout -- <path>`, which reads the index, still counts.
+_PATH_AT_A_REV_RE = re.compile(
+    r'(?:\b[0-9a-f]{7,40}|\{[^{}\s]+\}|\bHEAD(?:[~^]\d*)*):'
+    r'[^\s\'"`),\]]+')
+_CHECKOUT_AT_A_REV_RE = re.compile(
+    r'\b(?:checkout|restore)\b(?P<mid>[^\n]*?)[\'"]?--[\'"]?(?=[\s,\]\)])')
+
+
+def _strip_paths_read_at_a_commit(line):
+    """`line` with every path it reads at a named revision blanked out."""
+    line = _PATH_AT_A_REV_RE.sub('', line)
+    m = _CHECKOUT_AT_A_REV_RE.search(line)
+    if m:
+        tokens = [t for t in re.split(r'[\s,\'"\[\]()]+', m.group('mid')) if t]
+        if any(t.startswith('--source') or not t.startswith('-')
+               for t in tokens):
+            line = line[:m.end()]
+    return line
+
+
 PINNED_PERMALINK_RE = re.compile(
     r'https?://(?:github\.com/[^/\s]+/[^/\s]+/(?:blob|tree|raw)/'
     r'|raw\.githubusercontent\.com/[^/\s]+/[^/\s]+/)[0-9a-f]{40}/[^\s)\]>"\'`]*')
@@ -11778,7 +11816,9 @@ def _names_another_repo(line, path, own_slug):
        'qualifies it by another repository ("OtherSet\'s tools/x.py"). Nor '
        'about history, which names a path as it was: a generated view (its '
        'source is read), a closed todo item, a `## Story` section, or a '
-       'record file precedent.json declares in `record_paths`.',
+       'record file precedent.json declares in `record_paths`; nor a path a '
+       'line reads at a named commit (`<rev>:path`, or checkout/restore '
+       'given a revision before `--`).',
        selects_on_removal=True)
 def _rename_updates_links(ctx):
     base = _published_default_branch()
@@ -11954,7 +11994,9 @@ def _rename_updates_links(ctx):
                 # repository's file: the same rule the sync uses before it
                 # removes a file no source ships any more (2026-10-19).
                 if old in line and _names_path(_strip_other_repo_urls(
-                        PINNED_PERMALINK_RE.sub('', line), _own_slug), old) \
+                        PINNED_PERMALINK_RE.sub(
+                            '', _strip_paths_read_at_a_commit(line)),
+                        _own_slug), old) \
                         and not _names_another_repo(line, old, _own_slug):
                     if moved and is_guarded_fallback(rel, line, old):
                         continue  # the fallback beside tools/, as templates write it
@@ -12166,6 +12208,37 @@ def _docs_name_no_removed_path(ctx):
 DECOMMISSIONED_PATHS_REGISTRY = 'process/decommissioned_paths.json'
 
 
+
+def _mirrored_ships():
+    """-> {repo-relative path} of each file a catalogue mirror carries
+    because a practice in that mirror ships it (checkin._shipped_by_practices).
+
+    WHY (2026-12-01, a consumer). It had decommissioned process/upstream/tools
+    when its engine moved to its own tools/; the mirror then began carrying
+    the three tools/ files two catalogue practices ship, at the same place,
+    and this check read them as the old engine copy come back. They are a
+    different mechanism, delivered by declaration, and the sync needs them
+    beside the practice that names them."""
+    try:
+        import checkin
+    except ImportError:
+        return set()
+    out = set()
+    for mf in sorted((ROOT / 'process').glob('manifest*.json')):
+        try:
+            up = json.loads(mf.read_text(encoding='utf-8')).get('upstream')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not isinstance(up, dict):
+            continue
+        where = str(up.get('vendored_at') or
+                    ('process/upstream' if mf.name == 'manifest.json' else '')).strip('/')
+        if not where or '..' in pathlib.PurePosixPath(where).parts:
+            continue
+        out |= {f'{where}/{rel}' for rel in checkin._shipped_by_practices(ROOT / where)}
+    return out
+
+
 @check('decommission-deletes-files', 'tree',
        'every path this repo declared decommissioned is still absent, and '
        'every decommissioning carries the reason it happened',
@@ -12204,7 +12277,7 @@ def _decommission_deletes_files(ctx):
     if not entries:
         raise NotApplicable(f'{DECOMMISSIONED_PATHS_REGISTRY} declares no '
                             f'decommissioning -- nothing to hold')
-    tracked = set(_git('ls-files').stdout.split())
+    tracked = set(_git('ls-files').stdout.split()) - _mirrored_ships()
     out = []
     for i, e in enumerate(entries):
         if not isinstance(e, dict) or not e.get('path'):
@@ -12686,7 +12759,8 @@ _MANDATORY_SECTIONS = ('rule', 'why', 'story', 'install')   # 'detail' is option
        'number and every [slug](slug.md) link names a real practice; it '
        'links no GitHub repository but this one; its ## Rule is non-empty '
        'and does not end on a lead-in; and an on-demand practice has a '
-       'written, complete index_clause within the length limit; and it '
+       'written, complete index_clause within the length limit; a roles: '
+       'field names only known roles; and it '
        'carries ## Rule, ## Why, ## Story and ## Install',
        'whether the Rule is good, or the index line apt -- only the shape a '
        'script can see. A source set or consumer is not held to it here: '
@@ -12739,6 +12813,17 @@ def _practice_file_shape(ctx):
             out.append(Finding(rel(f), f'slug {slug!r} is also used by '
                                        + ', '.join(rel(o) for o in by_slug[slug]
                                                    if o != f)))
+        # A role a session can never declare would hide the practice from
+        # nobody and mislead every reader (spec/ROLE_PACKAGES_PROPOSAL.md).
+        try:
+            import precedent_role as _pr
+            bad = _pr.unknown(fm.get('roles'))
+        except ImportError:
+            bad = []
+        if bad:
+            out.append(Finding(rel(f), f'roles: names {", ".join(bad)}, which is '
+                                       f'no known role -- the roles are '
+                                       f'{", ".join(_pr.ROLES)}'))
         target = (fm.get('checked_by') or 'null').strip().strip('"')
         if target not in ('null', '') and not (ctx.root / target).exists():
             out.append(Finding(rel(f), f'checked_by names {target!r}, which does '

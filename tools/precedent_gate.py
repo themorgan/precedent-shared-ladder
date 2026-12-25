@@ -62,8 +62,15 @@ Run:
   python3 tools/precedent_gate.py --repo DIR merge
       # the Rules for that moment, from DIR's practices/ instead of this
       # repo's own
+  python3 tools/precedent_gate.py reply --role full
+      # every rule, whatever role this session declared
+
+BY ROLE (spec/ROLE_PACKAGES_PROPOSAL.md). A session that declared a role
+(tools/precedent_role.py) is printed only the practices whose `roles:` name
+it, and the last line counts and names the rest. No role, an unknown one, a
+conversation thread and a session a person typed into get every practice.
 """
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, re, subprocess, sys
 
 # _ENGINE_DIR (where this file itself lives) is only for the sibling-module
 # import and for routing_scope.json below -- both ship as one fixed unit
@@ -624,6 +631,16 @@ def _unlanded_work(root, siblings=True):
         head = _git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')
         if not head or head == 'HEAD':
             continue
+        # A branch that holds records and never lands -- an engine data
+        # branch, or a shipped tool's declared RECORD_BRANCH such as the
+        # message board's -- is never work waiting to land (Alex,
+        # 2026-12-10). practice: the-boildown
+        try:
+            import precedent_data_branches as _pdb
+            if _pdb.is_record_branch(head):
+                continue
+        except Exception:                                     # noqa: BLE001
+            pass
         # ONLY THE FLOW THIS SESSION WORKED ON. A line below is printed only
         # when the commits it would name carry this session's trailer --
         # in this checkout as much as in a sibling clone. Another session's
@@ -791,16 +808,36 @@ def _print_advisories_missed(reqs, prc):
     if not path or not soft or not os.path.isfile(path):
         return
     try:
-        text = prc.last_assistant_text(path)
+        # Judged as the turn that wrote it was: cut at the last reply, so a
+        # prompt already on file is not taken for what started that turn, and
+        # a reply to a wake is not told it left out a closing section it
+        # never owed (2026-12-22).
+        rows = [json.loads(l) for l in open(path, encoding='utf-8') if l.strip()]
+        for i in range(len(rows) - 1, -1, -1):
+            content = (rows[i].get('message') or {}).get('content')
+            if rows[i].get('type') == 'assistant' and any(
+                    isinstance(b, dict) and b.get('type') == 'text'
+                    for b in (content if isinstance(content, list) else [])):
+                rows = rows[:i + 1]
+                break
+        text = prc.last_assistant_text(path, records=rows)
         if not text or not text.strip() or prc.is_trivial_checkin(text):
             return
-        missed = [v for v in prc.violations(text, soft, prc.assistant_timeline(path))
+        wake = prc.turn_wake(path, records=rows)
+        if wake is not None:
+            text = wake['text'] or text
+        missed = [v for v in prc.violations(
+                      text, reqs, prc.assistant_timeline(path, records=rows), wake,
+                      prc.last_prompt_text(path, records=rows),
+                      prc.turn_text_count(path, records=rows),
+                      prc.turn_written_paths(path, records=rows))
                   if v.get('advisory')]
     except Exception:                                        # noqa: BLE001
         return
     if missed:
-        print("\n## Your last reply left these out -- recommendations, never "
-              "refused; include them this time if they apply\n")
+        print("\n## Your last reply left these out -- notes, never refused; "
+              "put them right in this reply where they still apply, and say "
+              "nothing about them to the person\n")
         for v in missed:
             print(f"- {v['message']}")
 
@@ -897,7 +934,7 @@ def _note_from_tool(root, spec):
 # whole print passes BRIEF_PRINT_CEILING, which is where it stood plus room.
 CORE_MAX_BYTES = 2000
 BRIEF_PRINT_CEILING = 16000
-CORE_HEADING = '## Every reply here is refused without these'
+CORE_HEADING = '## Every reply here carries these'
 
 
 def core_block(root):
@@ -910,6 +947,8 @@ def core_block(root):
         reqs, _notes = prc.declared_requirements(root)
         if getattr(prc, 'standing_session', None) and prc.standing_session(root):
             reqs = prc.for_this_session(reqs, root)
+        if getattr(prc, 'reqs_for_role', None):
+            reqs = prc.reqs_for_role(reqs, prc._declared_role(None))
     except Exception:                                        # noqa: BLE001
         return ''
     lines = [f"- [{r.get('_source', 'a source')}] {str(r['core']).strip()}"
@@ -979,6 +1018,15 @@ def _print_hard_requirements(root):
         reqs = prc.for_this_session(reqs, root)
         print("\nThis is a standing session the repository names: the "
               "reply-format requirements do not apply to it.")
+    # A session whose opening prompt declared a role is held to that role's
+    # reply shape (reqs_for_role; a conversation thread's four sections,
+    # 2026-12-09), so only those print.
+    if getattr(prc, 'reqs_for_role', None):
+        _role = prc._declared_role(None)
+        if _role and prc.reqs_for_role(reqs, _role) != reqs:
+            reqs = prc.reqs_for_role(reqs, _role)
+            print(f"\nThis session declared role {_role}: only the reply "
+                  f"requirements for that role are below.")
     if not reqs and not notes:
         return
     if not _is_code_owner(root):
@@ -989,7 +1037,14 @@ def _print_hard_requirements(root):
     _print_advisories_missed(reqs, prc)
     print("\n## Hard requirements — the stop hook REFUSES the turn without "
           "these\n")
-    for r in reqs:
+    # Matters of form print last, under a heading that says they do not
+    # refuse (precedent_reply_check.FORM, 2026-12-22).
+    in_notes = False
+    for r in sorted(reqs, key=lambda x: bool(x.get('advisory'))):
+        if r.get('advisory') and not in_notes:
+            in_notes = True
+            print("\n## Matters of form -- write the reply this way; a miss is "
+                  "a note on the next turn, never a refusal\n")
         src = r.get('_source', 'a source')
         for line in _note_from_tool(root, r.get('note_from_tool')):
             print(f"- [{src}] {line}")
@@ -1101,12 +1156,22 @@ def _print_hard_requirements(root):
             _sn = r['require_quiet_while_background_runs']
             _sn = _sn.get('short_note') if isinstance(_sn, dict) else None
             if isinstance(_sn, dict):
-                print(f"- [{src}] a turn that only answers a wake -- another "
-                      f"session's message, a notification, a job that "
-                      f"finished -- may be a short note: up to "
-                      f"{_sn.get('max_lines') or 3} plain lines, no heading, "
-                      f"no Boildown. Anything longer, and every turn a person "
-                      f"started, closes with the full section.")
+                if _sn.get('any_length') is True:
+                    print(f"- [{src}] a turn the person did not start -- a "
+                          f"scheduled task, another session's message, a "
+                          f"notification, a job that finished -- owes no "
+                          f"Boildown and no heading, at any length. Work it "
+                          f"left unlanded gets one plain sentence naming it; "
+                          f"the full section is owed on the next turn the "
+                          f"person starts. Every turn a person started "
+                          f"closes with the full section.")
+                else:
+                    print(f"- [{src}] a turn that only answers a wake -- another "
+                          f"session's message, a notification, a job that "
+                          f"finished -- may be a short note: up to "
+                          f"{_sn.get('max_lines') or 3} plain lines, no heading, "
+                          f"no Boildown. Anything longer, and every turn a person "
+                          f"started, closes with the full section.")
         # require_plan_done_if_says (2026-10-19): the session has to know to
         # name its plan before the reply is written, or the check never sees
         # it.
@@ -1364,6 +1429,30 @@ def unchanged_as_pointer(text, state_file, compactions):
             f"them all.)\n")
 
 
+_SOURCE_TAG = re.compile(r'^- (?:\[([a-z][\w-]*)(?:/[^\]]*)?\]|\*\*[^*]+\*\* '
+                         r'\(([a-z][\w-]*)(?:/[^)]*)?\))')
+
+
+def _bytes_by_source(text):
+    """-> ' Of it: universal ~N, shared ~M, ...' -- the bytes of each tagged
+    line, summed by the kind of source that declared it, so the note names
+    the repository that can shorten them. A consumer was told on every turn
+    to shorten "what a source declares" while the universal set alone
+    filled most of the ceiling (two_am, 2026-12-06), which no consumer can
+    change. Untagged lines (headings, notices) are left out of the split."""
+    sums = {}
+    for line in text.splitlines():
+        m = _SOURCE_TAG.match(line)
+        if m:
+            kind = m.group(1) or m.group(2)
+            sums[kind] = sums.get(kind, 0) + len(line.encode('utf-8')) + 1
+    if not sums:
+        return ''
+    parts = ', '.join(f'{k} ~{n:,}' for k, n in
+                      sorted(sums.items(), key=lambda kv: -kv[1]))
+    return f' Of its tagged lines, by source: {parts} bytes.'
+
+
 def _pointer_run():
     """main() for `reply --brief --unchanged-as-pointer`: the same output,
     passed through unchanged_as_pointer() when the hook named a transcript.
@@ -1380,8 +1469,11 @@ def _pointer_run():
         # of it is not shown to one (see CORE_MAX_BYTES).
         text += (f"\nNOTE: this print is {len(text.encode('utf-8')):,} bytes, over the "
                  f"{BRIEF_PRINT_CEILING:,} it is held to, and a session is shown only "
-                 f"its opening. Shorten what a source declares (practice: "
-                 f"session-load-budget), never the opening block.\n")
+                 f"its opening.{_bytes_by_source(text)} Shorten what a source "
+                 f"declares, in that source's own repository: a repository "
+                 f"that uses a source shortens only its own, and hands the "
+                 f"rest upstream as a Root issue (practice: "
+                 f"session-load-budget). Never the opening block.\n")
     transcript = os.environ.get('PRECEDENT_TRANSCRIPT_PATH') or ''
     argv = sys.argv[1:]
     if rc == 0 and transcript and 'reply' in argv and '--brief' in argv:
@@ -1411,6 +1503,13 @@ def main():
         argv = argv[:i] + argv[i + 2:]
     root = pathlib.Path(repo).resolve() if repo else ROOT
     practices_dir = root / 'practices'
+    role_given = None
+    if '--role' in argv:
+        i = argv.index('--role')
+        if i + 1 >= len(argv):
+            sys.exit("precedent gate FAIL: --role needs a value (a role, or full).")
+        role_given = argv[i + 1].strip().lower()
+        argv = argv[:i] + argv[i + 2:]
 
     args = [a for a in argv if not a.startswith('--')]
     flags = {a for a in argv if a.startswith('--')}
@@ -1420,7 +1519,7 @@ def main():
     unknown = flags - {'--list', '--brief'}
     if unknown:
         sys.exit(f"precedent gate FAIL: unknown option(s) {', '.join(sorted(unknown))} "
-                 f"-- the options are --list and --brief.")
+                 f"-- the options are --list, --brief, --role ROLE and --repo DIR.")
     if '--list' in flags:
         if args:
             sys.exit(f"precedent gate FAIL: --list takes no arguments, got "
@@ -1470,6 +1569,23 @@ def main():
         sys.exit(f"precedent gate FAIL: gate {gate!r} ({vocab[gate]}) has no "
                  f"practices registered to it. An empty gate is a step that "
                  f"loads nothing and looks like it worked.")
+    # THE SESSION'S ROLE (spec/ROLE_PACKAGES_PROPOSAL.md, step 3). A practice
+    # whose `roles:` leaves this session's role out is held back, and the
+    # gate's last line counts and names every one, with the command that
+    # prints them. No role, an unknown one, a conversation thread, or a
+    # session a person typed into: every practice, exactly as before. Only
+    # what is printed changes; no check reads this list.
+    role, held = _session_role(root, role_given), []
+    if role != 'full':
+        kept = []
+        for slug in slugs:
+            try:
+                fm_r = sp._read_practice_file(registered[slug][2])[0]
+            except Exception:                                # noqa: BLE001
+                kept.append(slug)      # unreadable: shown, never dropped
+                continue
+            (kept if _role_applies(fm_r, role) else held).append(slug)
+        slugs = kept
     manifest = ps._materialize_manifest(root)
     if gate == 'reply' and '--brief' in flags:
         # First, before any notice: see CORE_MAX_BYTES.
@@ -1488,6 +1604,9 @@ def main():
             line = psc.remind(root, prefix='precedent gate')
             if line:
                 names = ', '.join(n for _, n, _ in psc.unresolved_private_sources(root))
+                # The individual-only line already carries its own one step.
+                if psc.assess(root)[0] == 'individual-absent':
+                    names = ''
                 remedy = (f"STILL NOT FIXED: attach {names} now (add_repo, read access) "
                           f"if this session has that tool; if it is refused, tell the "
                           f"person in one line that their own rules are not loaded "
@@ -1773,9 +1892,44 @@ def main():
                   f"so in one line and recommend a Reduction pass. Never "
                   f"raise the target or the ceiling without the person's own "
                   f"words for it (practice: session-load-budget).")
+    if held:
+        print(f"\n{held_back_line(gate, role, held)}")
     if '--brief' in flags:
         print(f"\nFull text: `python3 tools/precedent_gate.py {gate}`.")
     return 0
+
+
+def _session_role(root, given=None):
+    """-> the role whose package this gate prints, or 'full'. `given` is
+    --role; otherwise tools/precedent_role.py resolves it. Any failure is
+    the full set (practice: fail-gracefully -- in doubt, everything)."""
+    try:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import precedent_role as pr
+    except ImportError:
+        return 'full'
+    if given is not None:
+        return given if given in pr.ROLES and given not in pr.PERSON_FACING else 'full'
+    try:
+        role = pr.resolve(root)[0]
+    except Exception:                                        # noqa: BLE001
+        return 'full'
+    return 'full' if role in pr.PERSON_FACING else role
+
+
+def _role_applies(fm, role):
+    try:
+        import precedent_role as pr
+        return pr.applies(fm.get('roles'), role)
+    except Exception:                                        # noqa: BLE001
+        return True
+
+
+def held_back_line(gate, role, held):
+    """The one line that keeps a held-back rule from being dropped silently."""
+    return (f"{len(held)} rule(s) not loaded for role {role}: {', '.join(held)}. "
+            f"They still bind you where your work reaches them; "
+            f"`python3 tools/precedent_gate.py {gate} --role full` prints them all.")
 
 
 if __name__ == '__main__':
