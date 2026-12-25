@@ -597,6 +597,10 @@ ENGINE_FILES = [
     # (2026-10-05). Beside precedent_identity.py, which it reads, and in
     # every kind of repo, since each channel that filters runs in all of them.
     'precedent_audience.py',
+    # The session's declared role, which the gates filter by and the practice
+    # check validates (spec/ROLE_PACKAGES_PROPOSAL.md, 2026-12-03). Every kind
+    # of repo, beside precedent_audience.py: the gates run in all of them.
+    'precedent_role.py',
     # The remote branches a code owner can delete across the session's
     # repositories, for the ladder set's stale-branch-cleanup (2026-10-05).
     'precedent_stale_branches.py',
@@ -695,6 +699,8 @@ ENGINE_FILES = [
     # named 'precedent_reply_check')" on every single turn. Reproduced in a
     # stripped vendor tree before this line was added.
     'precedent_reply_check.py',
+    # Opt-in, read-only measurement of the Stop checks; no enforcement change.
+    'precedent_stop_check.py',
     # The registry of files the engine reads from a set's own folder, which
     # the reply check, close detection, the vocabulary list, the resolver and
     # the set copier all take their names from (2026-11-01,
@@ -7295,6 +7301,15 @@ def _raw_kept_entry(dest_root, item):
     return e if isinstance(e, dict) else {}
 
 
+def _send_upstream_holds(dest_root, detail, item):
+    """doc_lint.handoff_reference_holds, or a URL where doc_lint is absent."""
+    try:
+        import doc_lint
+    except ImportError:
+        return bool(_URL_IN_DETAIL_RE.search(detail))
+    return doc_lint.handoff_reference_holds(dest_root, detail, names=(str(item),))
+
+
 def block_problems(dest_root, item, lacks, local_text):
     """-> [(id, title, problem)] for each lacked block whose verdict is
     missing or does not hold. `lacks` is the block titles; `local_text` is
@@ -7318,9 +7333,12 @@ def block_problems(dest_root, item, lacks, local_text):
             elif q not in have:
                 out.append((bid, title, 'covered, but its "quote" is not in the local text any more'))
         elif kind == 'send-upstream':
-            if not _URL_IN_DETAIL_RE.search(str(v.get('detail') or '')):
+            if not _send_upstream_holds(dest_root, str(v.get('detail') or ''), item):
                 out.append((bid, title, 'send-upstream needs "detail": the link to the '
-                            'pull request or issue that carries it to BestPractice'))
+                            'pull request or issue that carries it to BestPractice, '
+                            'or the path of an open todo/ item naming it with a '
+                            '`## Prompt Please` block -- the route that needs read '
+                            'access only'))
         elif kind == 'local-add-on':
             p = str(v.get('practice') or '')
             if not p or not (dest_root / p).is_file():
@@ -10658,8 +10676,8 @@ def untested_tip_refusal(clone, commit, pb=None):
     taken, or None to take it.
 
     None off main, where the source has no GitHub test, when the tip carries
-    a passed marker or GitHub says it passed, and when GitHub cannot be
-    asked at all (said as a NOTICE, as Update Vendors says it)."""
+    a passed marker or GitHub verifies an actual passing run for its tree.
+    An unread verdict refuses the tip, just like a running or failed test."""
     if FOLLOWED_BRANCH != SOURCE_BRANCH or not commit:
         return None
     pb = pb or _source_branches_module(clone)
@@ -10672,15 +10690,10 @@ def untested_tip_refusal(clone, commit, pb=None):
         marked = pb.passed_markers(clone) or set()
         if marked and _rev(clone, f'{commit}^{{tree}}') in marked:
             return None
-        state, detail = pb.github_test_state(clone, commit, tests)
+        state, detail = pb.github_test_state(clone, commit, tests, exact_tree=True)
     except Exception as e:  # never let the question itself break a refresh
         state, detail = 'unknown', str(e)
     if state == 'passed':
-        return None
-    if state == 'unknown':
-        print(f"NOTICE: precedent_vendor_engine refresh: could not ask GitHub "
-              f"whether {SOURCE_BRANCH}'s test passed on {commit[:12]} "
-              f"({detail}), so this takes it without knowing.")
         return None
     return (f"the newest {SOURCE_BRANCH}, {commit[:12]}, has no passing GitHub "
             f"test yet ({state}: {detail}), and a refresh takes only a "
@@ -10723,7 +10736,7 @@ def newest_passed_main(clone, tip, pb=None, window=PASSED_WINDOW):
         try:
             if marked and _rev(clone, f'{sha}^{{tree}}') in marked:
                 return sha, n
-            if tests and pb.github_test_state(clone, sha, tests)[0] == 'passed':
+            if tests and pb.github_test_state(clone, sha, tests, exact_tree=True)[0] == 'passed':
                 return sha, n
         except Exception:  # noqa: BLE001
             return None, n
