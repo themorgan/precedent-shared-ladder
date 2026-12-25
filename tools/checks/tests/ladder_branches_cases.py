@@ -1266,8 +1266,19 @@ def check_private_repo_skipped_gate_is_not_main_test():
                  '    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n')
 
         def run(path, conclusion):
-            return {'path': path, 'status': 'completed', 'conclusion': conclusion,
+            return {'id': path, 'path': path, 'status': 'completed',
+                    'conclusion': conclusion,
                     'created_at': '2026-10-09T12:00:00Z', 'html_url': 'U'}
+
+        def jobs(path):
+            # The engine counts a green run only when its job list shows the
+            # test steps ran (2026-12-25: planted runs with no job list read
+            # as UNKNOWN, and a first install failed on this test).
+            job = pathlib.Path(path).stem
+            steps = getattr(pb, '_REQUIRED_TEST_STEPS', {}).get(job) or ()
+            return {'jobs': [{'name': job, 'conclusion': 'success',
+                              'steps': [{'name': s, 'conclusion': 'success'}
+                                        for s in steps]}]}
 
         class GH:
             def __init__(self, runs):
@@ -1278,6 +1289,8 @@ def check_private_repo_skipped_gate_is_not_main_test():
                     return {'full_name': 'o/r'}, None
                 if '/pulls' in path:
                     return [], None
+                if '/jobs?' in path:
+                    return jobs(path.split('/actions/runs/')[1].split('/jobs?')[0]), None
                 if '/actions/workflows/' in path:
                     wf = path.split('/actions/workflows/')[1].split('/')[0]
                     return {'workflow_runs': [
